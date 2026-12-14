@@ -1,0 +1,382 @@
+% Raport tehnic - format LNCS (llncs.cls de la Springer; pe Overleaf: template "Springer LNCS")
+\documentclass[runningheads]{llncs}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[romanian]{babel}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usepackage{booktabs}
+\usepackage{url}
+
+\begin{document}
+
+\title{Shell la distanță prin socket-uri TCP: aplicație client--server în C}
+\titlerunning{Shell la distanță prin TCP}
+
+% TODO: completează numele, afilierea și adresa de e-mail
+\author{Dragoș-Alexandru Materniuc}
+\authorrunning{Dragoș-Alexandru. Materniuc}
+\institute{Facultatea de Informatică Iași, Universitatea Alexandru Ioan Cuza, România \\
+\email{dragos-alexandru.materniuc@info.uaic.ro}}
+
+\maketitle
+
+\begin{abstract}
+Lucrarea descrie o aplicație client--server scrisă în C care emulează
+funcționalitatea de bază a unui shell la distanță: utilizatorul scrie o comandă
+în client, serverul o execută și returnează ieșirea. Aplicația folosește TCP,
+un proces dedicat pentru fiecare client și un protocol propriu la nivel
+aplicație bazat pe cadre cu lungime explicită. Sunt prezentate tehnologiile,
+arhitectura, specificația protocolului și șase scenarii de utilizare.
+\end{abstract}
+
+\keywords{TCP \and socket-uri \and shell la distanță \and protocol de aplicație \and fork}
+
+%----------------------------------------------------------------------
+\section{Introducere}
+
+Proiectul implementează o aplicație client--server în limbajul C care
+reproduce, într-o formă simplificată, comportamentul unui shell la distanță
+(în stilul SSH): utilizatorul tastează o comandă în client, serverul o execută
+local, iar clientul primește și afișează rezultatul.
+
+Obiectivele proiectului sunt:
+(i) execuția la distanță a comenzilor, cu returnarea atât a ieșirii standard,
+cât și a erorilor;
+(ii) deservirea simultană a mai multor clienți, izolați între ei;
+(iii) păstrarea unei stări per sesiune, în special a directorului curent,
+astfel încât comanda \texttt{cd} să funcționeze;
+(iv) un protocol propriu la nivel aplicație, cu încadrare explicită a
+mesajelor deasupra TCP;
+(v) robustețe: fără depășiri de buffer și tratarea corectă a întreruperii
+conexiunii.
+Autentificarea și criptarea nu fac parte din versiunea curentă (v.\ secțiunea
+\ref{sec:concl}); aplicația este destinată rețelelor de test.
+
+%----------------------------------------------------------------------
+\section{Tehnologii aplicate}
+
+\textbf{TCP.} Comunicarea folosește TCP (\texttt{SOCK\_STREAM}), care oferă
+conexiune, livrare fiabilă și în ordine a octeților \cite{rfc9293}. UDP a fost
+respins: ar fi cerut retransmisii și reordonare implementate manual, iar
+ieșirea unei comenzi poate avea dimensiune arbitrară. În schimb, TCP este un
+flux de octeți fără granițe de mesaj, de aceea aplicația definește propria
+încadrare (secțiunea \ref{sec:proto}).
+
+\textbf{API-ul de socket-uri.} Se folosesc funcțiile POSIX \texttt{socket},
+\texttt{bind}, \texttt{listen}, \texttt{accept} și \texttt{connect}
+\cite{stevens}, iar \texttt{getifaddrs} afișează adresele serverului la pornire.
+
+\textbf{Concurență prin procese.} Serverul creează câte un proces pentru
+fiecare client (\texttt{fork}). Motivul principal este că directorul curent
+este un atribut al procesului: cu fire de execuție, un \texttt{chdir} ar
+afecta toți clienții. În plus, o eroare într-o sesiune nu poate opri serverul.
+Alternativele bazate pe \texttt{select}/\texttt{epoll} ar cere stare manuală
+per client și ar fi blocate de comenzile de lungă durată.
+
+\textbf{Execuția comenzilor.} Fiecare comandă rulează într-un proces copil
+prin \texttt{execl("/bin/sh", "sh", "-c", linie)}, ceea ce oferă gratuit
+pipe-uri, expandare de nume de fișiere, ghilimele și \texttt{\&\&}. Ieșirea
+standard și cea de eroare sunt redirectate printr-un \texttt{pipe} către
+procesul de sesiune (\texttt{dup2}), iar \texttt{waitpid} și un handler pentru
+\texttt{SIGCHLD} împiedică apariția proceselor zombie \cite{kerrisk}.
+Opțiunea \texttt{MSG\_NOSIGNAL} transformă scrierea pe o conexiune închisă
+într-o eroare obișnuită, în locul semnalului \texttt{SIGPIPE}.
+
+%----------------------------------------------------------------------
+\section{Structura aplicației}
+\label{sec:struct}
+
+Modelul este client--server, cu \emph{un proces de sesiune per client}.
+Procesele sunt organizate pe trei niveluri (figura~\ref{fig:arch}):
+procesul părinte al serverului doar acceptă conexiuni; fiecare conexiune
+primește un proces de sesiune care ține starea clientului (directorul curent);
+fiecare comandă rulează într-un proces copil al sesiunii, creat pentru
+comanda respectivă.
+
+\begin{figure}
+\centering
+\begin{tikzpicture}[>=stealth, font=\footnotesize,
+  box/.style={draw, rounded corners, align=center, minimum height=1cm, text width=4.2cm}]
+  \node[box, text width=2.3cm] (cli) at (0,0) {Client\\ (\texttt{client.c})};
+  \node[box] (par) at (6.2,2.4) {Server: proces părinte\\ \texttt{accept()} + \texttt{fork()}};
+  \node[box] (ses) at (6.2,0) {Proces de sesiune\\ (unul per client, \texttt{cwd} propriu)};
+  \node[box] (cmd) at (6.2,-2.4) {Proces comandă\\ \texttt{sh -c linie}};
+  \draw[->, dashed] (cli.north) |- node[pos=0.8, above, font=\scriptsize] {\texttt{connect()}} (par.west);
+  \draw[->] (par) -- node[right, font=\scriptsize] {\texttt{fork()} la fiecare \texttt{accept()}} (ses);
+  \draw[<->] (cli) -- node[above, font=\scriptsize] {TCP: cadre} (ses);
+  \draw[->] ([xshift=-1cm]ses.south) -- node[left, font=\scriptsize] {\texttt{fork()}, \texttt{execl()}} ([xshift=-1cm]cmd.north);
+  \draw[->] ([xshift=1cm]cmd.north) -- node[right, font=\scriptsize] {pipe: stdout+stderr} ([xshift=1cm]ses.south);
+\end{tikzpicture}
+\caption{Arhitectura aplicației: procese și canale de comunicare.}
+\label{fig:arch}
+\end{figure}
+
+Conceptele folosite în modelare sunt:
+\begin{itemize}
+\item \textbf{Straturi de cod.} (a) transport: \texttt{read\_all} și
+\texttt{write\_all}, care repetă operația până la transferul complet și
+reiau după \texttt{EINTR}; (b) cadre: \texttt{send\_frame} și
+\texttt{recv\_frame}; (c) aplicație: \texttt{session}, \texttt{run} și
+\texttt{cd}.
+\item \textbf{Sesiunea ca automat de stări}: așteptare comandă $\rightarrow$
+(\texttt{cd} \textbar\ execuție) $\rightarrow$ așteptare comandă, până la
+\texttt{exit}, sfârșit de conexiune sau eroare (tabelul~\ref{tab:states}).
+\item \textbf{Starea per sesiune}: directorul curent este modificat de
+procesul de sesiune însuși (\texttt{chdir}) și moștenit de fiecare comandă.
+\item \textbf{Redirectarea intrării/ieșirii}: \texttt{stdin} este legat la
+\texttt{/dev/null}, iar \texttt{stdout} și \texttt{stderr} la capătul de
+scriere al pipe-ului.
+\item \textbf{Gestiunea semnalelor}: părintele reapează copiii cu
+\texttt{SIGCHLD}; sesiunea restabilește acțiunea implicită, deoarece
+așteaptă explicit fiecare comandă cu \texttt{waitpid}.
+\end{itemize}
+
+Figura~\ref{fig:seq} detaliază schimbul de mesaje pentru comenzile
+\texttt{cd /tmp}, \texttt{ls} și \texttt{exit}.
+
+\begin{figure}
+\centering
+\begin{tikzpicture}[>=stealth, font=\scriptsize,
+  actor/.style={draw, align=center, minimum width=2.2cm, minimum height=0.7cm}]
+  \node[actor] (c) at (0,0) {Client};
+  \node[actor] (s) at (4.6,0) {Sesiune (server)};
+  \node[actor] (k) at (9.2,0) {\texttt{sh -c}};
+  \foreach \n in {c,s,k} {\draw[dashed] (\n.south) -- ++(0,-7);}
+
+  \draw[->] (0,-1) -- node[above] {cadru CMD: \texttt{cd /tmp}} (4.6,-1);
+  \node[draw, fill=white, anchor=west] at (4.75,-1.6) {\texttt{chdir(/tmp)}};
+  \draw[->] (4.6,-2.2) -- node[above] {cadru gol (terminator)} (0,-2.2);
+
+  \draw[->] (0,-3) -- node[above] {cadru CMD: \texttt{ls}} (4.6,-3);
+  \draw[->] (4.6,-3.6) -- node[above] {\texttt{fork()}, \texttt{execl()}} (9.2,-3.6);
+  \draw[->] (9.2,-4.2) -- node[above] {ieșire prin pipe} (4.6,-4.2);
+  \draw[->] (4.6,-4.8) -- node[above] {cadru DATE ($\leq$ 4096 B)} (0,-4.8);
+  \draw[->] (9.2,-5.4) -- node[above] {terminare (EOF pe pipe)} (4.6,-5.4);
+  \draw[->] (4.6,-6) -- node[above] {cadru gol (terminator)} (0,-6);
+
+  \draw[->] (0,-6.8) -- node[above] {cadru CMD: \texttt{exit}} (4.6,-6.8);
+\end{tikzpicture}
+\caption{Diagramă de secvență: schimbul de mesaje într-o sesiune.}
+\label{fig:seq}
+\end{figure}
+
+%----------------------------------------------------------------------
+\section{Protocolul de comunicare}
+\label{sec:proto}
+
+\subsection{Transport și încadrare}
+
+Protocolul rulează peste TCP; serverul ascultă pe portul 1234 (constanta
+\texttt{PORT}), iar clientul primește adresa IP și portul ca argumente. O
+conexiune TCP corespunde unei singure sesiuni. Protocolul este de tip
+cerere--răspuns, strict alternat: clientul trimite următoarea comandă abia
+după ce a primit cadrul terminator al răspunsului precedent.
+
+Toate mesajele, în ambele sensuri, au forma unui \emph{cadru}
+(tabelul~\ref{tab:frame}): un prefix de 4 octeți cu lungimea
+(\texttt{uint32}, ordinea octeților de rețea) urmat de exact $L$ octeți de
+payload. Lungimea $L=0$ este validă. Limitele sunt $L \leq 1024$ pentru cadrele
+trimise de client (\texttt{MAX\_CMD}) și $L \leq 4096$ pentru cele trimise de
+server (\texttt{CHUNK}); un cadru care depășește limita este tratat ca eroare
+de protocol, iar conexiunea se închide.
+
+\begin{table}
+\caption{Structura unui cadru.}
+\label{tab:frame}
+\centering
+\begin{tabular}{llll}
+\toprule
+Câmp & Dimensiune & Codificare & Conținut \\
+\midrule
+Lungime $L$ & 4 octeți & \texttt{uint32}, big-endian & numărul de octeți din payload \\
+Payload & $L$ octeți & octeți bruți (text) & date \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Mesaje client $\rightarrow$ server}
+
+Singurul tip de mesaj este cadrul \textbf{CMD}: o linie de text, fără caracter
+de linie nouă și fără octet NUL. Serverul o interpretează astfel:
+\begin{itemize}
+\item \texttt{exit} (linia exactă): serverul închide sesiunea, fără răspuns;
+\item \texttt{cd} sau \texttt{cd} urmat de spațiu și un director: serverul
+apelează \texttt{chdir} în procesul de sesiune; fără argument se folosește
+directorul \texttt{\$HOME};
+\item orice altă linie, inclusiv linia goală: se execută prin
+\texttt{/bin/sh -c}.
+\end{itemize}
+
+\subsection{Mesaje server $\rightarrow$ client}
+
+Răspunsul la o comandă este o secvență de zero sau mai multe cadre
+\textbf{DATE} ($L \geq 1$) urmate de un cadru \textbf{TERMINATOR} ($L=0$).
+Cadrele DATE conțin ieșirea standard și ieșirea de eroare a comenzii,
+intercalate în ordinea în care au fost scrise în pipe. Clientul afișează
+payload-ul fiecărui cadru și se oprește la terminator. Comanda \texttt{exit}
+nu primește răspuns.
+
+\subsection{Erori}
+
+Erorile de nivel aplicație sunt raportate în același canal, ca text în cadre
+DATE (urmate de terminator): \texttt{cd: <dir>: <motiv>}, \texttt{server: pipe
+failed}, \texttt{server: fork failed}. Mesajele shell-ului (de exemplu
+„comandă negăsită”) ajung tot în cadre DATE. Codul de ieșire al comenzii nu
+este transmis. Erorile de transport (sfârșit de conexiune, eroare la
+citire/scriere, lungime peste limită) închid sesiunea de pe ambele părți; la
+client apare mesajul \texttt{Connection closed}.
+
+\begin{table}
+\caption{Automatul de stări al sesiunii de pe server.}
+\label{tab:states}
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{p{2cm}p{2.9cm}p{4.0cm}p{1.6cm}}
+\toprule
+Stare & Eveniment & Acțiune & Stare nouă \\
+\midrule
+AȘTEPTARE & CMD \texttt{cd [dir]} & \texttt{chdir}; la eroare, cadru DATE cu mesajul; terminator & AȘTEPTARE \\
+AȘTEPTARE & CMD \texttt{exit} & închide socket-ul & ÎNCHIS \\
+AȘTEPTARE & alt CMD & \texttt{pipe}, \texttt{fork}, \texttt{sh -c} & EXECUȚIE \\
+EXECUȚIE & date în pipe & cadre DATE & EXECUȚIE \\
+EXECUȚIE & EOF pe pipe & \texttt{waitpid}; terminator & AȘTEPTARE \\
+orice stare & EOF sau eroare pe socket, $L>1024$ & închide sesiunea (în EXECUȚIE, \texttt{kill} pe \texttt{sh}) & ÎNCHIS \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%----------------------------------------------------------------------
+\section{Scenarii de utilizare}
+
+\subsection{Execuții cu succes}
+
+\textbf{Scenariul S1: o comandă simplă.} Clientul tastează \texttt{ls -l}.
+Pe rețea circulă cadrul CMD (octeții \texttt{00 00 00 05} urmați de
+\texttt{ls -l}). Serverul rulează comanda, trimite ieșirea în unul sau mai
+multe cadre DATE (câte 4096 de octeți cel mult; o ieșire mare, de exemplu
+\texttt{cat /etc/services}, ocupă mai multe cadre) și apoi cadrul terminator
+\texttt{00 00 00 00}. Clientul afișează lista de fișiere și cere o nouă
+comandă.
+{\small
+\begin{verbatim}
+> ls -l
+total 12
+-rwxr-xr-x 1 user user 17432 client
+-rw-r--r-- 1 user user  4120 client.c
+>
+\end{verbatim}}
+
+\textbf{Scenariul S2: starea persistentă și pipe-uri.} Clientul tastează
+\texttt{cd /tmp}: serverul apelează \texttt{chdir} în sesiune și răspunde doar
+cu terminatorul. Comanda următoare, \texttt{pwd}, rulează într-un copil care
+moștenește noul director și afișează \texttt{/tmp}. O comandă ca
+\texttt{ls | wc -l} funcționează, deoarece este interpretată de
+\texttt{sh -c}.
+{\small
+\begin{verbatim}
+> cd /tmp
+> pwd
+/tmp
+> ls | wc -l
+7
+\end{verbatim}}
+
+\textbf{Scenariul S3: doi clienți simultan, închidere curată.} Doi clienți se
+conectează la același server; fiecare are propriul proces de sesiune. Primul
+execută \texttt{cd /var}, al doilea nu schimbă directorul. La \texttt{pwd},
+primul vede \texttt{/var}, al doilea directorul din care a pornit serverul:
+sesiunile sunt izolate. La \texttt{exit}, fiecare sesiune se încheie, iar
+procesele sunt reapate de handlerul \texttt{SIGCHLD} al părintelui.
+
+\subsection{Execuții eșuate}
+
+\textbf{Scenariul E1: comandă inexistentă.} Clientul tastează \texttt{foo}.
+Shell-ul scrie o eroare pe \texttt{stderr}, care ajunge în cadre DATE, urmate
+de terminator; sesiunea rămâne activă. Textul exact depinde de shell-ul
+sistemului (de exemplu \texttt{sh: line 1: foo: command not found}). Limitare:
+codul de ieșire nu este transmis, deci clientul nu poate deosebi o eroare de
+o ieșire obișnuită.
+{\small
+\begin{verbatim}
+> foo
+sh: line 1: foo: command not found
+>
+\end{verbatim}}
+
+\textbf{Scenariul E2: \texttt{cd} într-un director inexistent.}
+Clientul tastează \texttt{cd /inexistent}. \texttt{chdir} eșuează, serverul
+trimite într-un cadru DATE textul \texttt{cd: /inexistent: No such file or
+directory}, apoi terminatorul. Directorul curent al sesiunii rămâne
+neschimbat.
+
+\textbf{Scenariul E3: întreruperea conexiunii.} Clientul rulează o comandă cu
+ieșire nesfârșită (\texttt{yes}) și este oprit cu Ctrl-C; nucleul închide
+socket-ul. La următoarea scriere, \texttt{send} din server eșuează (datorită
+\texttt{MSG\_NOSIGNAL} nu apare \texttt{SIGPIPE}), serverul trimite
+\texttt{SIGKILL} lui \texttt{sh}, îl așteaptă cu \texttt{waitpid} și încheie
+sesiunea; procesul părinte continuă să accepte conexiuni. În situația
+inversă, când serverul se oprește, clientul detectează sfârșitul conexiunii
+la \texttt{recv\_frame}, afișează \texttt{Connection closed} și iese cu
+codul 1.
+
+%----------------------------------------------------------------------
+\section{Concluzii}
+\label{sec:concl}
+
+Aplicația îndeplinește obiectivele propuse: execuție la distanță, sesiuni
+izolate cu director curent persistent, un protocol cu încadrare explicită și
+tratarea erorilor de transport. Îmbunătățiri posibile:
+\begin{itemize}
+\item \textbf{Securitate}: autentificare (parolă cu hash sau chei publice) și
+criptarea canalului cu TLS (OpenSSL) sau cu \texttt{secretstream} din
+libsodium; în prezent, orice client care ajunge la port primește un shell cu
+drepturile utilizatorului serverului, iar traficul este în clar. Ca măsură
+minimă, serverul se poate lega doar la interfața de loopback.
+\item \textbf{Terminal interactiv}: un pseudo-terminal (\texttt{forkpty})
+pentru programe interactive (\texttt{vim}, \texttt{top}) și transmiterea
+Ctrl-C printr-un tip nou de cadru.
+\item \textbf{Extinderea protocolului}: un octet de tip în cadru, pentru a
+transmite codul de ieșire, a separa \texttt{stdout} de \texttt{stderr}, a
+anula o comandă și a negocia versiunea.
+\item \textbf{Robustețe}: \texttt{poll} cu timeout pe pipe, pentru joburile
+rulate în fundal care țin pipe-ul deschis; limite de conexiuni și de resurse
+(\texttt{setrlimit}), rularea ca utilizator fără privilegii, jurnalizarea
+comenzilor.
+\item \textbf{Portabilitate și scalare}: IPv6 prin \texttt{getaddrinfo} și,
+pentru multe conexiuni, un model bazat pe \texttt{epoll}.
+\end{itemize}
+
+%----------------------------------------------------------------------
+\begin{thebibliography}{8}
+
+\bibitem{rfc9293}
+Eddy, W.: Transmission Control Protocol (TCP). RFC 9293, IETF (2022)
+
+\bibitem{rfc793}
+Postel, J.: Transmission Control Protocol. RFC 793, IETF (1981)
+
+\bibitem{rfc4253}
+Ylonen, T., Lonvick, C.: The Secure Shell (SSH) Transport Layer Protocol.
+RFC 4253, IETF (2006)
+
+\bibitem{stevens}
+Stevens, W.R., Fenner, B., Rudoff, A.M.: UNIX Network Programming, Volume 1:
+The Sockets Networking API, 3rd edn. Addison-Wesley (2003)
+
+\bibitem{kerrisk}
+Kerrisk, M.: The Linux Programming Interface. No Starch Press (2010)
+
+\bibitem{posix}
+The Open Group: IEEE Std 1003.1-2017 (POSIX.1-2017), Base Specifications,
+Issue 7 (2018)
+
+\bibitem{lncs}
+Springer: LNCS Guidelines. \url{https://link.springer.com/series/558/information-for-authors-and-editors}
+
+\end{thebibliography}
+
+\end{document}
+
